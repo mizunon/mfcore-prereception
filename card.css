@@ -1,0 +1,156 @@
+/* 分岐カード (card.html)。色の変数は app.css と同じ値 (app.css は読まない = 事前受付の画面の変更に引きずられない)。 */
+:root {
+  --bg: #12161c;
+  --panel: #1b212a;
+  --line: #2f3945;
+  --text: #eef2f6;
+  --sub: #9aa7b4;
+  --accent: #3b82f6;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --err: #f87171;
+  --danger: #b91c1c;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", sans-serif;
+  font-size: 16px;
+  -webkit-text-size-adjust: 100%;
+}
+
+body { padding: 0 12px calc(24px + env(safe-area-inset-bottom)); }
+
+[hidden] { display: none !important; }
+
+header, main, #alerts { max-width: 640px; margin-left: auto; margin-right: auto; }
+
+header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: calc(10px + env(safe-area-inset-top)) 0 6px;
+}
+
+h1 { font-size: 20px; margin: 0; }
+#ver { color: var(--sub); font-size: 12px; }
+.sub { color: var(--sub); }
+
+/* ── 警告 (赤 = 古い / 時刻が合わない / 新しいカードがある、はスクロールしても上に残る。黄の注記は残さない) ── */
+#alerts { position: sticky; top: 0; z-index: 5; }
+.alert {
+  margin: 0 0 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 15px;
+  line-height: 1.5;
+}
+.alert b { display: block; font-size: 19px; }
+.alert.err { background: #7f1d1d; border: 2px solid var(--err); }
+.alert.warn { background: #5b4208; border: 1px solid var(--warn); }
+
+/* ── 作成時刻など ── */
+#info {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 12px;
+  margin: 6px 0 10px;
+  font-size: 15px;
+  line-height: 1.6;
+}
+#eventLine { font-weight: 600; overflow-wrap: anywhere; }
+#genTime { font-size: 22px; font-weight: 700; }
+.genRow { white-space: nowrap; }
+
+/* ── 席 ── */
+#seats { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.seat {
+  position: relative;
+  background: var(--panel);
+  border: 2px solid var(--line);
+  border-radius: 12px;
+  padding: 8px 12px 12px;
+}
+.seatHead { display: flex; align-items: baseline; gap: 12px; }
+.seatLabel { font-size: 24px; font-weight: 800; white-space: nowrap; }
+.seatName { font-size: 18px; color: #bfdbfe; overflow-wrap: anywhere; }
+.seatName.guest { color: var(--sub); }
+.choice {
+  margin-top: 2px;
+  font-size: clamp(28px, 9vw, 44px);
+  font-weight: 800;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+/* 未確定 (仮の値) */
+.seat.pending { border-color: var(--warn); }
+.seat.pending .choice { color: var(--warn); }
+.tag {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 10px;
+  border-radius: 999px;
+  background: var(--warn);
+  color: #1b1300;
+  font-size: 15px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+/* 分岐の記録なし */
+.seat.none .choice { color: var(--sub); font-size: 20px; font-weight: 600; }
+
+/* ── 古い / 時刻が合わない / このタブより新しいカードがある ── */
+html[data-age="stale"] .seat,
+html[data-age="future"] .seat { border-style: dashed; border-color: var(--err); }
+html[data-age="stale"] .seat > *,
+html[data-age="future"] .seat > * { opacity: 0.45; }
+html[data-age="stale"] .seat::after,
+html[data-age="future"] .seat::after {
+  content: "古い可能性";
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+}
+html[data-age="future"] .seat::after { content: "時刻が合いません"; }
+
+/* ── 確認中 (読み込み直後 / 裏から戻った最初の 1 コマ。古い内容を「新しい顔」で見せない) ── */
+html[data-age="checking"] #info,
+html[data-age="checking"] #seats { opacity: 0.2; }
+
+/* ── 読めなかったとき ── */
+#problem {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px 14px 16px;
+  margin: 10px 0;
+  font-size: 17px;
+  line-height: 1.6;
+}
+#problemText { margin: 0; }
+#reloadBtn {
+  margin-top: 12px;
+  min-height: 48px;
+  padding: 8px 16px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.note { color: var(--sub); font-size: 12px; line-height: 1.6; margin: 16px 0 0; }

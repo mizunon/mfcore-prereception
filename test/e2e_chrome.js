@@ -3,6 +3,8 @@
  *   カメラ読取 → 一覧 → リロードしても残る → まとめ QR の表示 (画面の QR を読み戻して照合) → 消去
  * を実際のページで確かめる。続けて、版を上げたときの切り替え (設定の「最新版に更新」/ 開いた直後の自動切り替え /
  * 作業中の「新しい版があります」) も確かめる。
+ * 分岐カード (card.html) も同じ流れの中で確かめる: 表示 / 開いたまま 20 分を過ぎると警告に変わる / '#' が変わると描き直す /
+ * 新しいカードの検査 / 壊れたデータ / 回線なし / 版の切り替え (分岐カードを知らない古い版が入っている端末を含む)。
  *
  *   node test/e2e_chrome.js
  *
@@ -21,6 +23,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const qrcode = require(path.join(__dirname, '..', 'vendor', 'qrcode.js'));
 const Codec = require(path.join(__dirname, '..', 'codec.js'));
+const CardCodec = require(path.join(__dirname, '..', 'cardcodec.js'));
 
 const ROOT = path.join(__dirname, '..');
 const EXTERNAL_URL = process.env.E2E_URL || '';
@@ -133,7 +136,8 @@ const MEMBERS_JS = `Array.from(document.querySelectorAll('#members li')).map(li 
 
 // ── サイトの写しと配信 ──
 
-const SITE_ITEMS = ['index.html', 'app.css', 'app.js', 'codec.js', 'store.js', 'sw.js', 'version.js', 'manifest.webmanifest', 'vendor', 'icons'];
+// sw.js の ASSETS にあるファイルは全部ここに入れる (無いと写しで cache.addAll が 404 になり Service Worker が入らない。run_node.js が検査する)
+const SITE_ITEMS = ['index.html', 'app.css', 'app.js', 'codec.js', 'store.js', 'sw.js', 'version.js', 'card.html', 'card.css', 'card.js', 'cardcodec.js', 'manifest.webmanifest', 'vendor', 'icons'];
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8',
@@ -197,6 +201,140 @@ async function waitFor(cdp, expr, ms) {
     await sleep(300);
   }
   return false;
+}
+
+// ── 分岐カード (card.html) ──
+
+const CARD_HOST = 'e2e-host';
+const CARD_LATEST_KEY = 'mfcore.card.latest.' + CARD_HOST;
+const unixNow = () => Math.floor(Date.now() / 1000);
+const CARD_SESSION_AT = unixNow() - 30 * 60;   // コマの開始は固定 (作成時刻だけ違うカードを「同じ内容」にするため)
+
+/** 検査用のカード (4 席: 確定の会員 / 確定のゲスト / 未確定 / 分岐の記録なし)。edit で中身を変える。 */
+function sampleCard(generatedAt, edit) {
+  const card = {
+    generatedAt, sessionStartedAt: CARD_SESSION_AT, eventLabel: 'テストイベント', hostLabel: CARD_HOST,
+    seats: [
+      { label: '1', name: '山田 太郎', choice: '3:空魚', confirmed: true, guest: false },
+      { label: '2', name: '', choice: '0:うごめく遷移口', confirmed: true, guest: true },
+      { label: '3', name: 'sato', choice: '3:空魚', confirmed: false, guest: false },
+      { label: '4', name: 'tanaka', choice: null, confirmed: false, guest: false },
+    ],
+  };
+  if (edit) edit(card);
+  return card;
+}
+
+const cardFragment = card => CardCodec.toFragment(CardCodec.encode(card));
+const cardUrl = card => URL_BASE + 'card.html' + cardFragment(card);
+
+/** Base32 の中身 (CRC を除く) を書き換えて CRC を付け直す (版の違うデータなどを作る)。 */
+function rebuildCardText(text, edit) {
+  const body = Array.from(Codec.base32Decode(text)).slice(0, -2);
+  edit(body);
+  const crc = Codec.crc16(body, 0, body.length);
+  body.push((crc >> 8) & 0xFF, crc & 0xFF);
+  return Codec.base32Encode(body);
+}
+
+const CARD_AGE_JS = `document.documentElement.getAttribute('data-age')`;
+const CARD_SEATS_JS = `Array.from(document.querySelectorAll('#seats .seat')).map(li => li.querySelector('.seatLabel').textContent + '|' + (li.querySelector('.seatName') ? li.querySelector('.seatName').textContent : '') + '|' + li.querySelector('.choice').textContent + '|' + li.className)`;
+const CARD_SEATS_4 = JSON.stringify(['席 1|山田 太郎|3:空魚|seat', '席 2|ゲスト|0:うごめく遷移口|seat', '席 3|sato|未確定3:空魚|seat pending', '席 4|tanaka|分岐の記録なし|seat none']);
+const cardAlertJs = id => `(() => { const a = document.getElementById('${id}'); return a.hidden ? '' : a.textContent; })()`;
+
+/** 別のページを挟んでから分岐カードを開く (同じ文書のまま '#' だけ変わるのを避ける = QR を読んで新しく開いたのと同じ)。 */
+async function openCard(cdp, card) {
+  await cdp.send('Page.navigate', { url: 'about:blank' });
+  await sleep(200);
+  await cdp.send('Page.navigate', { url: cardUrl(card) });
+  await waitFor(cdp, `${CARD_AGE_JS} !== 'checking' && !!document.getElementById('ver').textContent`, 5000);
+}
+
+/** 分岐カードの表示と警告 (Service Worker の有無に関係しない部分)。終わったら事前受付の画面に戻す。 */
+async function testCardPage(cdp, backToIndex) {
+  console.log('== 分岐カード: 表示');
+  await cdp.evaluate(`localStorage.removeItem('${CARD_LATEST_KEY}')`);
+  await openCard(cdp, sampleCard(unixNow() - 30));
+  check(await cdp.evaluate(CARD_AGE_JS) === 'fresh', '読んだ直後は警告なし (fresh)');
+  let seats = JSON.stringify(await cdp.evaluate(CARD_SEATS_JS));
+  check(seats === CARD_SEATS_4, '席ごとに 席ラベル / 名前 (ゲスト) / 分岐 (未確定・記録なし) が出る: ' + seats);
+  check(await cdp.evaluate(`document.title.includes('作成') && document.title.includes('${CARD_HOST}')`), '題名に作成時刻と Host の名前');
+  check(await cdp.evaluate(`document.getElementById('eventLine').textContent === 'テストイベント' && document.getElementById('sessionLine').textContent.includes('開始のコマ')`), 'イベント名とコマの開始時刻');
+  check((await cdp.evaluate(cardAlertJs('alertPending'))).includes('2 席'), '未確定の席の数を知らせる');
+  check(await cdp.evaluate(cardAlertJs('alertAge')) === '' && await cdp.evaluate(cardAlertJs('alertNewer')) === '' && await cdp.evaluate(cardAlertJs('alertSkew')) === '', '古さ / 新しいカード / 時計の警告は出ていない');
+  check(await cdp.evaluate(`document.getElementById('ver').textContent.startsWith('v')`), '版が出ている');
+  check(await cdp.evaluate(`document.documentElement.scrollWidth <= window.innerWidth`), '横にはみ出していない');
+  check(await cdp.evaluate(`getComputedStyle(document.querySelector('.choice')).fontSize`).then(s => parseFloat(s) >= 28), '分岐の文字は 28 px 以上');
+  await cdp.screenshot(path.join(TMP, 'shot_card_1_fresh.png'));
+
+  console.log('== 分岐カード: 開いたまま 20 分を過ぎると警告に変わる (読み込み直しなし)');
+  await openCard(cdp, sampleCard(unixNow() - (20 * 60 - 6)));
+  await cdp.evaluate(`window.__mark = 'same-document'`);
+  check(await cdp.evaluate(CARD_AGE_JS) === 'fresh', '作成から 19 分 54 秒 = まだ警告なし');
+  check(await waitFor(cdp, `${CARD_AGE_JS} === 'stale'`, 15000), '開いたまま 20 分を過ぎると stale になる');
+  check(await cdp.evaluate(`window.__mark`) === 'same-document', '読み込み直さずに変わった (開いている間ずっと判定している)');
+  const staleText = await cdp.evaluate(cardAlertJs('alertAge'));
+  check(staleText.includes('古い可能性') && staleText.includes('この端末の時刻') && staleText.includes('読み直して'), '警告に作成時刻と端末の時刻、読み直しの案内: ' + staleText.slice(0, 60));
+  check(JSON.stringify(await cdp.evaluate(CARD_SEATS_JS)) === CARD_SEATS_4, '警告を出しても内容は隠さない');
+  check(await cdp.evaluate(`getComputedStyle(document.querySelector('.seat'), '::after').content.includes('古い')`), '各席にも「古い可能性」の印');
+  await cdp.screenshot(path.join(TMP, 'shot_card_2_stale.png'));
+
+  console.log('== 分岐カード: 時計のずれ (作成時刻が先)');
+  await openCard(cdp, sampleCard(unixNow() + 25 * 60));
+  check(await cdp.evaluate(CARD_AGE_JS) === 'future', '作成時刻が 25 分先 = 警告 (future)');
+  check((await cdp.evaluate(cardAlertJs('alertAge'))).includes('時刻が合いません'), '「時刻が合いません」');
+  check(await cdp.evaluate(`localStorage.getItem('${CARD_LATEST_KEY}')`).then(v => !v || JSON.parse(v).g < unixNow() + 60), '時計が大きく進んだカードは「新しいカード」の記録にしない');
+  await openCard(cdp, sampleCard(unixNow() + 5 * 60));
+  check(await cdp.evaluate(CARD_AGE_JS) === 'skew' && (await cdp.evaluate(cardAlertJs('alertSkew'))).includes('時計が少しずれています'), '作成時刻が 5 分先 = 黄色の注記 (skew)');
+  check(await cdp.evaluate(cardAlertJs('alertAge')) === '', '5 分のずれでは赤い警告にしない');
+  await cdp.evaluate(`localStorage.removeItem('${CARD_LATEST_KEY}')`);
+
+  console.log("== 分岐カード: '#' が変わると描き直す (同じタブに別の QR が来た)");
+  const cardA = sampleCard(unixNow() - 90);                                             // 未確定あり
+  const cardB = sampleCard(unixNow() - 20, c => { c.seats[2].confirmed = true; });      // 席 3 が確定に変わった
+  await openCard(cdp, cardA);
+  await cdp.evaluate(`window.__mark = 'same-document'`);
+  await cdp.evaluate(`location.hash = ${JSON.stringify(cardFragment(cardB))}`);
+  check(await waitFor(cdp, `document.querySelectorAll('#seats .seat.pending').length === 0`, 4000), "location.hash を変えると新しい内容になる (席 3 が確定)");
+  await cdp.send('Page.navigate', { url: cardUrl(cardA) });   // '#' だけ違う URL への移動 = 読み込み直しにならない
+  check(await waitFor(cdp, `document.querySelectorAll('#seats .seat.pending').length === 1`, 4000), "'#' だけ違う URL を開いても描き直す");
+  check(await cdp.evaluate(`window.__mark`) === 'same-document', '読み込み直しは起きていない (hashchange で描いた)');
+
+  console.log('== 分岐カード: このタブより新しいカードがある');
+  // この時点の記録は cardB (新しい・内容が違う)。表示中は cardA (古い)
+  const newerText = await cdp.evaluate(cardAlertJs('alertNewer'));
+  check(newerText.includes('新しいカードがあります') && await cdp.evaluate(CARD_AGE_JS) === 'stale', '古いほうのタブに「このタブより新しいカードがあります」: ' + newerText.slice(0, 40));
+  await cdp.screenshot(path.join(TMP, 'shot_card_3_newer.png'));
+  await openCard(cdp, cardB);
+  check(await cdp.evaluate(cardAlertJs('alertNewer')) === '' && await cdp.evaluate(CARD_AGE_JS) === 'fresh', '新しいほうには出ない');
+  await openCard(cdp, sampleCard(cardB.generatedAt - 60, c => { c.seats[2].confirmed = true; }));
+  check(await cdp.evaluate(cardAlertJs('alertNewer')) === '', '内容が同じで作成時刻だけ古い (同じ QR の 1 分前) なら出ない');
+  await openCard(cdp, cardB);
+  await cdp.evaluate(`localStorage.setItem('${CARD_LATEST_KEY}', JSON.stringify({ g: ${cardB.generatedAt + 5}, d: 'ffffffff' }))`);   // 別のタブが新しいカードを読んだ
+  check(await waitFor(cdp, `${cardAlertJs('alertNewer')} !== ''`, 4000), '開いている間に別のタブが新しいカードを読むと、読み込み直しなしで警告が出る');
+  await cdp.evaluate(`localStorage.removeItem('${CARD_LATEST_KEY}')`);
+
+  console.log('== 分岐カード: 読めないデータ');
+  const good = CardCodec.encode(sampleCard(unixNow()));
+  const problemJs = `(() => { const p = document.getElementById('problem'); return p.hidden ? '' : document.getElementById('problemText').textContent; })()`;
+  const openRaw = async frag => {
+    await cdp.send('Page.navigate', { url: 'about:blank' });
+    await sleep(200);
+    await cdp.send('Page.navigate', { url: URL_BASE + 'card.html' + frag });
+    await waitFor(cdp, `${CARD_AGE_JS} !== 'checking'`, 5000);
+  };
+  await openRaw('');
+  check((await cdp.evaluate(problemJs)).includes('QR を読んで開くページ') && await cdp.evaluate(CARD_AGE_JS) === 'problem', "'#' なしで開くと使い方を出す");
+  check(await cdp.evaluate(`document.querySelectorAll('#seats .seat').length === 0 && document.getElementById('info').hidden`), '席は出さない');
+  await openRaw('#c=' + good.slice(0, good.length - 12));
+  check((await cdp.evaluate(problemJs)).includes('読み取りが欠けています'), '途中で切れた URL は「読み取りが欠けています」');
+  await openRaw('#c=' + good.slice(0, 30) + (good.charAt(30) === 'A' ? 'B' : 'A') + good.slice(31));
+  check((await cdp.evaluate(problemJs)).includes('読み取りが欠けています') && await cdp.evaluate(`document.querySelectorAll('#seats .seat').length`) === 0, '1 文字違いは席を出さない');
+  await openRaw('#c=' + rebuildCardText(good, b => { b[0] = 2; }));
+  check((await cdp.evaluate(problemJs)).includes('新しい形式') && await cdp.evaluate(`!document.getElementById('reloadBtn').hidden`), '版の違うデータは「新しい形式」と読み込み直しのボタン');
+  await cdp.screenshot(path.join(TMP, 'shot_card_4_problem.png'));
+
+  await backToIndex();
 }
 
 async function main() {
@@ -376,11 +514,14 @@ async function main() {
     check(JSON.stringify(await cdp.evaluate(MEMBERS_JS)) === JSON.stringify(['keep1|RCDR-26-K0001']), 'リロード後も同じ');
     await cdp.screenshot(path.join(TMP, 'shot_7_after_close_delete.png'));
 
+    await testCardPage(cdp, open);
+    check(JSON.stringify(await cdp.evaluate(MEMBERS_JS)) === JSON.stringify(['keep1|RCDR-26-K0001']), '分岐カードを開いた後も、事前受付の一覧はそのまま');
+
     console.log('== Service Worker / 回線なし');
     const sw = await cdp.evaluate(`navigator.serviceWorker.getRegistration().then(r => !!(r && (r.active || r.installing || r.waiting)))`);
     check(sw, 'Service Worker が登録されている');
     const cached = await cdp.evaluate(`caches.keys().then(async ks => { const k = ks.find(x => x.startsWith('prereception-')); if (!k) return -1; return (await (await caches.open(k)).keys()).length; })`);
-    check(cached >= 13, 'アプリ一式がキャッシュに入っている (' + cached + ' 件)');
+    check(cached >= 17, 'アプリ一式 (事前受付 + 分岐カード) がキャッシュに入っている (' + cached + ' 件)');
     check(cdp.consoleErrors.length === 0, 'ここまで画面のエラーなし' + (cdp.consoleErrors.length ? ': ' + cdp.consoleErrors.join(' / ') : ''));
     await cdp.send('Network.enable');
     if (server) server.down = true;
@@ -389,6 +530,11 @@ async function main() {
     await sleep(1500);
     check(await cdp.evaluate(`!!document.getElementById('camBtn') && document.getElementById('ver').textContent.startsWith('v')`), '回線なしでも開ける');
     check(JSON.stringify(await cdp.evaluate(MEMBERS_JS)) === JSON.stringify(['keep1|RCDR-26-K0001']), '回線なしでも一覧が出る');
+    await openCard(cdp, sampleCard(unixNow() - 10));
+    check(JSON.stringify(await cdp.evaluate(CARD_SEATS_JS)) === CARD_SEATS_4 && await cdp.evaluate(CARD_AGE_JS) === 'fresh', '回線なしでも分岐カードが開ける (データは QR の URL に入っている)');
+    await cdp.send('Page.navigate', { url: URL_BASE + 'index.html' });
+    await sleep(1200);
+    check(await cdp.evaluate(`!!document.getElementById('camBtn')`), '回線なしのまま事前受付に戻れる');
     if (server) {
       await cdp.evaluate(`document.getElementById('settings').open = true`);
       await cdp.evaluate(`document.getElementById('updateBtn').click()`);
@@ -443,6 +589,71 @@ async function main() {
       await sleep(800);
       check(JSON.stringify(await cdp.evaluate(MEMBERS_JS)) === KEEP, '切り替えても一覧は残る (3 回目)');
       check(await cdp.evaluate(cachesJs) === 'prereception-9.9.3', 'キャッシュは最新の版だけ');
+
+      const countCacheJs = `caches.keys().then(async ks => { const k = ks.find(x => x.startsWith('prereception-')); if (!k) return -1; return (await (await caches.open(k)).keys()).length; })`;
+      const noReloadFor = async ms => {
+        const t1 = await cdp.evaluate(`performance.timeOrigin`);
+        await sleep(ms);
+        return await cdp.evaluate(`performance.timeOrigin`) === t1;
+      };
+
+      console.log('== 版を上げる: 分岐カードは開くだけで切り替わる (聞かない)');
+      setSiteVersion(siteDir, '9.9.4');
+      const cardV = sampleCard(unixNow() - 5);
+      await cdp.send('Page.navigate', { url: 'about:blank' });
+      await sleep(300);
+      await cdp.send('Page.navigate', { url: cardUrl(cardV) });
+      check(await waitVersion(cdp, '9.9.4', 25000), '分岐カードを開くだけで v9.9.4 に切り替わる');
+      await sleep(800);
+      check(JSON.stringify(await cdp.evaluate(CARD_SEATS_JS)) === CARD_SEATS_4, "切り替え (読み込み直し) の後も同じカードが出る ('#' の中身が残る)");
+      check(await cdp.evaluate(cachesJs) === 'prereception-9.9.4', 'キャッシュは最新の版だけ: ' + await cdp.evaluate(cachesJs));
+      check(await noReloadFor(6000), '切り替えた後、読み込み直しを繰り返さない');
+
+      console.log('== 分岐カードを知らない古い版が入っている端末 (今の公開版 v1.0.2 に当たる) で、分岐カードの QR を読む');
+      const swPath = path.join(siteDir, 'sw.js');
+      const swFull = fs.readFileSync(swPath, 'utf8');
+      const swOld = swFull.replace(/\s*'card\.html',\s*'card\.css',\s*'card\.js',\s*'cardcodec\.js',/, '');
+      check(swOld !== swFull, '(準備) 写しの sw.js から分岐カードのファイルを外せた');
+      fs.writeFileSync(swPath, swOld);
+      setSiteVersion(siteDir, '9.9.5');
+      await cdp.evaluate(clearGuard);
+      await cdp.send('Page.navigate', { url: 'about:blank' });
+      await sleep(300);
+      await cdp.send('Page.navigate', { url: URL_BASE + 'index.html' });
+      check(await waitVersion(cdp, '9.9.5', 25000), '(準備) 古い版 v9.9.5 (分岐カードなし) に切り替えた');
+      await sleep(800);
+      check(await cdp.evaluate(countCacheJs) === 13, '(準備) 古い版のキャッシュは 13 件 (分岐カードなし): ' + await cdp.evaluate(countCacheJs));
+      fs.writeFileSync(swPath, swFull.split("'9.9.4'").join("'9.9.5'"));   // 分岐カード入りの sw.js に戻して…
+      setSiteVersion(siteDir, '9.9.6');                                     // …新しい版として公開する
+      await cdp.send('Page.navigate', { url: 'about:blank' });
+      await sleep(300);
+      await cdp.send('Page.navigate', { url: cardUrl(cardV) });
+      check(await waitFor(cdp, `document.querySelectorAll('#seats .seat').length === 4`, 8000), '古い版の端末でも、回線があれば分岐カードが開く (キャッシュに無いので回線から)');
+      check(await waitVersion(cdp, '9.9.6', 25000), '開いたまま新しい版 v9.9.6 に切り替わる');
+      await sleep(800);
+      check(JSON.stringify(await cdp.evaluate(CARD_SEATS_JS)) === CARD_SEATS_4, '切り替えの後も同じカードが出る');
+      check(await cdp.evaluate(countCacheJs) === 17, '切り替えの後は分岐カードもキャッシュに入っている: ' + await cdp.evaluate(countCacheJs));
+      check(await noReloadFor(6000), '読み込み直しを繰り返さない');
+      server.down = true;
+      await cdp.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+      await cdp.send('Page.reload', {});
+      await sleep(1500);
+      check(JSON.stringify(await cdp.evaluate(CARD_SEATS_JS)) === CARD_SEATS_4, 'その後は回線なしでも分岐カードが開ける');
+      server.down = false;
+      await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      cdp.consoleErrors.length = 0;   // 回線なしの間の「読み込めません」は想定どおり
+
+      console.log('== 事前受付を開いたことのない端末 (Service Worker なし) で、分岐カードの QR を読む');
+      await cdp.evaluate(`navigator.serviceWorker.getRegistrations().then(rs => Promise.all(rs.map(r => r.unregister()))).then(() => caches.keys()).then(ks => Promise.all(ks.map(k => caches.delete(k)))).then(() => true)`);
+      await cdp.send('Page.navigate', { url: 'about:blank' });
+      await sleep(500);
+      await cdp.send('Page.navigate', { url: cardUrl(cardV) });
+      check(await waitFor(cdp, `document.querySelectorAll('#seats .seat').length === 4`, 8000), '初めての端末でも分岐カードが開く');
+      await cdp.evaluate(`window.__mark = 'first-visit'`);
+      check(await waitFor(cdp, `navigator.serviceWorker.getRegistration().then(r => !!(r && r.active))`, 15000), '分岐カードのページだけで Service Worker が入る');
+      check(await waitFor(cdp, `${countCacheJs}.then(n => n === 17)`, 15000), '分岐カードのページだけでアプリ一式がキャッシュに入る');
+      await sleep(1500);
+      check(await cdp.evaluate(`window.__mark`) === 'first-visit', '初回の登録では読み込み直さない');
     }
 
     check(cdp.consoleErrors.length === 0, '画面のエラーなし' + (cdp.consoleErrors.length ? ': ' + cdp.consoleErrors.join(' / ') : ''));

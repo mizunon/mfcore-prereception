@@ -13,12 +13,14 @@
 <main>
   <div id="summary" class="msg">実行中…</div>
   <ol id="failures"></ol>
-  <p class="note">codec.js (会員 QR の解析 / まとめ QR の符号化) と store.js (保存) を、このブラウザで検査します。保存の検査は偽の保存領域を使うので、読み取り済みのリストには触りません。</p>
+  <p class="note">codec.js (会員 QR の解析 / まとめ QR の符号化)、store.js (保存)、cardcodec.js (分岐カードの復号と古さの判定) を、このブラウザで検査します。保存の検査は偽の保存領域を使うので、読み取り済みのリストには触りません。</p>
 </main>
 <script src="version.js"></script>
 <script src="codec.js"></script>
 <script src="store.js"></script>
+<script src="cardcodec.js"></script>
 <script src="test/tests.js"></script>
+<script src="test/card_tests.js"></script>
 <script src="test/run_browser.js"></script>
 </body>
 </html>

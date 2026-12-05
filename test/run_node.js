@@ -56,9 +56,55 @@ check(!/importScripts\s*\(/.test(swText.replace(/\/\*[\s\S]*?\*\//g, '').replace
 // Service Worker がキャッシュするファイルが実在し、index.html が読むファイルはすべてキャッシュに入っている
 const assets = (/var ASSETS = \[([\s\S]*?)\];/.exec(swText) || [, ''])[1].match(/'([^']+)'/g).map(s => s.slice(1, -1));
 for (const a of assets) if (a !== './') check(fs.existsSync(path.join(root, a)), 'キャッシュするファイルがある: ' + a);
-const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-const referenced = Array.from(html.matchAll(/(?:src|href)="([^"]+)"/g)).map(m => m[1]);
-for (const r of referenced) check(assets.includes(r), 'index.html が読むファイルはキャッシュに入れる: ' + r);
+// ページごとに: 読むファイルはすべてキャッシュに入っている / インラインの script・style・イベント属性が無い (CSP で禁じている)
+const pages = {};
+for (const page of ['index.html', 'card.html']) {
+  check(assets.includes(page), 'ページがキャッシュに入っている: ' + page);
+  const html = fs.readFileSync(path.join(root, page), 'utf8');
+  pages[page] = html;
+  const referenced = Array.from(html.matchAll(/(?:src|href)="([^"]+)"/g)).map(m => m[1]);
+  for (const r of referenced) check(assets.includes(r), page + ' が読むファイルはキャッシュに入れる: ' + r);
+  check(!/<script(?![^>]*\ssrc=)[^>]*>/i.test(html), page + ' にインラインの script が無い');
+  check(!/<style[\s>]/i.test(html) && !/\sstyle="/i.test(html), page + ' にインラインの style が無い');
+  check(!/\son[a-z]+="/i.test(html), page + ' にイベント属性 (on…=) が無い');
+}
+// 分岐カードはホーム画面に入れるものではない (manifest を読まない)。どこにも送信しないことを CSP でも強制する
+check(!/rel="manifest"/.test(pages['card.html']), 'card.html は manifest を読まない');
+check(/connect-src 'none'/.test(pages['card.html']), "card.html の CSP は connect-src 'none'");
+
+// e2e (test/e2e_chrome.js) がサイトの写しに入れる一覧に、キャッシュするファイルが全部ある (無いと写しで Service Worker が入らない)
+const e2eText = fs.readFileSync(path.join(__dirname, 'e2e_chrome.js'), 'utf8');
+const siteItems = (/const SITE_ITEMS = \[([\s\S]*?)\];/.exec(e2eText) || [, ''])[1].match(/'([^']+)'/g).map(s => s.slice(1, -1));
+for (const a of assets) if (a !== './') check(siteItems.includes(a) || siteItems.includes(a.split('/')[0]), 'e2e の写しに入れる: ' + a);
+
+// ── 分岐カード (cardcodec.js) ──
+const CardCodec = require(path.join(__dirname, '..', 'cardcodec.js'));
+const CardTests = require(path.join(__dirname, 'card_tests.js'));
+const cardResult = CardTests.run(CardCodec, Codec);
+pass += cardResult.pass;
+for (const f of cardResult.failures) failures.push('分岐カード: ' + f);
+
+// 分岐カードの QR の大きさ。Host (ZXing の QR_COMPACT) と同じく、URL の前半はバイト、Base32 の部分は英数字のモードで、誤り訂正は L
+function makeCardQr(url) {
+  const cut = url.indexOf('#c=') + 3;
+  qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
+  const qr = qrcode(0, 'L');
+  qr.addData(url.slice(0, cut), 'Byte');
+  qr.addData(url.slice(cut), 'Alphanumeric');
+  qr.make();
+  return qr;
+}
+const CARD_PAGE = 'https://mizunon.github.io/mfcore-prereception/card.html';
+for (const [label, vector, maxModules] of [
+  ['分岐カード 0 席', CardTests.VECTOR_0, 37],
+  ['分岐カード 4 席 (日本語 / 絵文字の名前を含む)', CardTests.VECTOR_4, 57],
+  ['分岐カード 8 席', CardTests.VECTOR_8, 65],
+]) {
+  const url = CARD_PAGE + CardCodec.toFragment(vector);
+  const n = makeCardQr(url).getModuleCount();
+  sizes.push(`${label}: URL ${url.length} 文字 → ${n} マス角 (誤り訂正 L、余白なし)`);
+  check(n <= maxModules, `${label} は ${maxModules} マス角以内 (実際 ${n})`);
+}
 
 console.log(sizes.join('\n'));
 console.log(`pass=${pass} fail=${failures.length}`);
