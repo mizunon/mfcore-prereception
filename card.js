@@ -139,18 +139,28 @@
       var li = document.createElement('li');
       li.className = 'seat' + (s.choice === null ? ' none' : (s.confirmed ? '' : ' pending'));
 
+      // 1 行目 = 呼ぶ名前 (大きく)、その下に席の番号 (小さく)。名前を呼びながらカードを渡すため。
+      // 名前の無い席 (ゲスト / Host が名前を入れない設定) は、席の番号を大きいまま出し、ゲストなら横に小さく「ゲスト」
       var head = document.createElement('div');
-      head.className = 'seatHead';
-      var label = document.createElement('span');
+      var label = document.createElement(s.name ? 'div' : 'span');
       label.className = 'seatLabel';
       label.textContent = '席 ' + s.label;
-      head.appendChild(label);
-      var nameText = s.name || (s.guest ? 'ゲスト' : '');
-      if (nameText) {
-        var name = document.createElement('span');
-        name.className = 'seatName' + (s.name ? '' : ' guest');
-        name.textContent = nameText;
+      if (s.name) {
+        head.className = 'seatHead';
+        var name = document.createElement('div');
+        name.className = 'seatName';
+        name.textContent = s.name;
         head.appendChild(name);
+        head.appendChild(label);
+      } else {
+        head.className = 'seatHead unnamed';
+        head.appendChild(label);
+        if (s.guest) {
+          var guest = document.createElement('span');
+          guest.className = 'seatName guest';
+          guest.textContent = 'ゲスト';
+          head.appendChild(guest);
+        }
       }
       li.appendChild(head);
 

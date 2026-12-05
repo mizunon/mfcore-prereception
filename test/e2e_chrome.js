@@ -203,6 +203,32 @@ async function waitFor(cdp, expr, ms) {
   return false;
 }
 
+// ── 事前受付の画面 (index.html) の読み込み待ち ──
+// 決まった秒数では待たない: 公開先 (E2E_URL) は回線越しなので、キャッシュを通さない再読み込みの直後は、スクリプトの読み込みに
+// 1 秒以上かかることがある (画面の部品はあるのに app.js がまだ動いていない状態を検査してしまう)。
+
+/** app.js が動いて最初の描画が終わっている (版の表示があり、グループの行にボタンがある)。__e2eOld = 読み込み直す前の文書の印。 */
+const INDEX_READY_JS = `!window.__e2eOld && !!document.getElementById('ver') && document.getElementById('ver').textContent.charAt(0) === 'v' && document.querySelectorAll('#groups button').length > 0`;
+
+/** 今の文書に印を付ける (この後の読み込み直し / 移動が終わる前の、古い文書を「準備できた」と見間違えないため)。 */
+async function markOldDocument(cdp) {
+  try { await cdp.evaluate(`window.__e2eOld = true`); } catch (e) { /* 評価できない文書 (読み込みの途中) はそのまま */ }
+}
+
+async function waitIndexReady(cdp) {
+  const ok = await waitFor(cdp, INDEX_READY_JS, 20000);
+  if (!ok) console.log('  (注意) 事前受付の画面の準備を 20 秒待っても終わりませんでした');
+  await sleep(200);
+  return ok;
+}
+
+/** 事前受付の画面を読み込み直して、描画が終わるまで待つ。ignoreCache = キャッシュ (Service Worker を含む) を通さない。 */
+async function reloadIndex(cdp, ignoreCache) {
+  await markOldDocument(cdp);
+  await cdp.send('Page.reload', ignoreCache ? { ignoreCache: true } : {});
+  return waitIndexReady(cdp);
+}
+
 // ── 分岐カード (card.html) ──
 
 const CARD_HOST = 'e2e-host';
@@ -263,6 +289,24 @@ async function testCardPage(cdp, backToIndex) {
   check((await cdp.evaluate(cardAlertJs('alertPending'))).includes('2 席'), '未確定の席の数を知らせる');
   check(await cdp.evaluate(cardAlertJs('alertAge')) === '' && await cdp.evaluate(cardAlertJs('alertNewer')) === '' && await cdp.evaluate(cardAlertJs('alertSkew')) === '', '古さ / 新しいカード / 時計の警告は出ていない');
   check(await cdp.evaluate(`document.getElementById('ver').textContent.startsWith('v')`), '版が出ている');
+  // 見た目の約束 (v1.1.1): 見出しなし・版は一番下 / 名前は大きく、その下に席の番号を小さく (名前を呼びながら渡す) / 名前の無い席は席の番号が大きい
+  check(await cdp.evaluate(`!document.querySelector('h1') && !document.querySelector('header')`), '見出し (分岐カード) は出さない');
+  check(await cdp.evaluate(`document.getElementById('ver').getBoundingClientRect().top >= document.querySelector('main > .note').getBoundingClientRect().bottom`), '版はページの一番下');
+  const look = await cdp.evaluate(`(() => {
+    const seats = document.querySelectorAll('#seats .seat');
+    const cs = (el) => { const s = getComputedStyle(el); return { size: s.fontSize, weight: s.fontWeight, color: s.color, top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom }; };
+    return {
+      name1: cs(seats[0].querySelector('.seatName')), label1: cs(seats[0].querySelector('.seatLabel')),
+      label2: cs(seats[1].querySelector('.seatLabel')), guest2: cs(seats[1].querySelector('.seatName')),
+      sub: cs(document.getElementById('nowTime').parentElement),
+      gap: seats[1].getBoundingClientRect().top - seats[0].getBoundingClientRect().bottom,
+    };
+  })()`);
+  check(look.name1.size === '24px' && look.name1.weight === '800', '名前は 24 px の太字 (以前の「席」と同じ大きさ): ' + look.name1.size + ' / ' + look.name1.weight);
+  check(look.label1.size === look.sub.size && look.label1.color === look.sub.color && look.label1.top >= look.name1.bottom - 1,
+    '席の番号は名前の下に、「この端末の時刻」と同じ大きさ・色: ' + look.label1.size + ' / ' + look.sub.size);
+  check(look.label2.size === '24px' && look.guest2.size === look.sub.size, '名前の無い席 (ゲスト) は席の番号が大きい: ' + look.label2.size);
+  check(look.gap <= 6.5, '席と席の間は 6 px 以下: ' + look.gap);
   check(await cdp.evaluate(`document.documentElement.scrollWidth <= window.innerWidth`), '横にはみ出していない');
   check(await cdp.evaluate(`getComputedStyle(document.querySelector('.choice')).fontSize`).then(s => parseFloat(s) >= 28), '分岐の文字は 28 px 以上');
   await cdp.screenshot(path.join(TMP, 'shot_card_1_fresh.png'));
@@ -339,6 +383,14 @@ async function testCardPage(cdp, backToIndex) {
 
 async function main() {
   if (!CHROME) throw new Error('Chrome が見つかりません (環境変数 CHROME にパスを指定)');
+  // 同じポートで別の Chrome (直前に流した検査の終了しきっていないものなど) が動いていると、そちらにつながってしまい、
+  // 前の回の保存データや偽カメラの映像で検査してしまう。先に確かめて止める
+  let portBusy = false;
+  try {
+    await fetch(`http://127.0.0.1:${PORT}/json/version`, { signal: AbortSignal.timeout(1500) });
+    portBusy = true;
+  } catch (e) { /* 何も動いていない = 正常 */ }
+  if (portBusy) throw new Error(`ポート ${PORT} で別の Chrome が動いています。少し待ってから流し直すか、環境変数 E2E_PORT で別のポートを指定してください`);
   fs.mkdirSync(TMP, { recursive: true });
   const siteDir = path.join(TMP, 'site');
   let server = null;
@@ -355,7 +407,8 @@ async function main() {
     '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
     `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
     '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-video-capture=${y4m}`,
-    '--autoplay-policy=no-user-gesture-required', '--window-size=520,1100', 'about:blank',
+    '--autoplay-policy=no-user-gesture-required', '--mute-audio',   // 読取音を PC のスピーカーから鳴らさない
+    '--window-size=520,1100', 'about:blank',
   ], { stdio: 'ignore' });
 
   let cdp;
@@ -366,7 +419,7 @@ async function main() {
     await cdp.send('Log.enable');
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 412, height: 915, deviceScaleFactor: 2, mobile: true });
 
-    const open = async () => { await cdp.send('Page.navigate', { url: URL_BASE + 'index.html' }); await sleep(1200); };
+    const open = async () => { await markOldDocument(cdp); await cdp.send('Page.navigate', { url: URL_BASE + 'index.html' }); await waitIndexReady(cdp); };
     await open();
 
     console.log('== 最初の画面');
@@ -399,8 +452,7 @@ async function main() {
     await cdp.screenshot(path.join(TMP, 'shot_2_scanned.png'));
 
     console.log('== リロード / 開き直しても残る');
-    await cdp.send('Page.reload', { ignoreCache: true });
-    await sleep(1200);
+    await reloadIndex(cdp, true);
     members = await cdp.evaluate(MEMBERS_JS);
     check(members.length === 3, 'リロード後も 3 人: ' + JSON.stringify(members));
     await cdp.send('Page.navigate', { url: 'about:blank' });
@@ -476,8 +528,7 @@ async function main() {
     await cdp.evaluate(`document.getElementById('dialogOk').click()`);
     members = await cdp.evaluate(MEMBERS_JS);
     check(members.length === 3 && !members.includes('yamada|RCDR-26-A7K2N5'), '「削除する」で 1 人だけ消える: ' + JSON.stringify(members));
-    await cdp.send('Page.reload', { ignoreCache: true });
-    await sleep(1200);
+    await reloadIndex(cdp, true);
     check((await cdp.evaluate(MEMBERS_JS)).length === 3, '削除した結果もリロード後に同じ');
     await cdp.screenshot(path.join(TMP, 'shot_5_after_delete.png'));
     await cdp.evaluate(`document.getElementById('settings').open = true`);
@@ -496,8 +547,7 @@ async function main() {
       s.addMember({ user_code: 'RCDR-26-H0001', username: 'handed1', issued_at: 0, sig });
       s.addMember({ user_code: 'RCDR-26-H0002', username: 'handed2', issued_at: 0, sig });
     })()`);
-    await cdp.send('Page.reload', { ignoreCache: true });
-    await sleep(1200);
+    await reloadIndex(cdp, true);
     check(JSON.stringify(await cdp.evaluate(MEMBERS_JS)) === JSON.stringify(['handed1|RCDR-26-H0001', 'handed2|RCDR-26-H0002']), '渡すグループ (2 人) を選んでいる');
     await cdp.evaluate(`document.getElementById('showBtn').click()`);
     await sleep(300);
@@ -509,8 +559,7 @@ async function main() {
     check(await cdp.evaluate(`document.querySelectorAll('#groups button:not(.add)').length === 1`), '渡したグループだけ消える (グループが 1 つに)');
     check(JSON.stringify(await cdp.evaluate(MEMBERS_JS)) === JSON.stringify(['keep1|RCDR-26-K0001']), '残りのグループの会員はそのまま');
     check(await cdp.evaluate(`document.getElementById('scanMsg').textContent.includes('グループ 2 を削除しました')`), '削除したことを知らせる');
-    await cdp.send('Page.reload', { ignoreCache: true });
-    await sleep(1200);
+    await reloadIndex(cdp, true);
     check(JSON.stringify(await cdp.evaluate(MEMBERS_JS)) === JSON.stringify(['keep1|RCDR-26-K0001']), 'リロード後も同じ');
     await cdp.screenshot(path.join(TMP, 'shot_7_after_close_delete.png'));
 
@@ -526,14 +575,12 @@ async function main() {
     await cdp.send('Network.enable');
     if (server) server.down = true;
     await cdp.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
-    await cdp.send('Page.reload', {});
-    await sleep(1500);
+    await reloadIndex(cdp, false);
     check(await cdp.evaluate(`!!document.getElementById('camBtn') && document.getElementById('ver').textContent.startsWith('v')`), '回線なしでも開ける');
     check(JSON.stringify(await cdp.evaluate(MEMBERS_JS)) === JSON.stringify(['keep1|RCDR-26-K0001']), '回線なしでも一覧が出る');
     await openCard(cdp, sampleCard(unixNow() - 10));
     check(JSON.stringify(await cdp.evaluate(CARD_SEATS_JS)) === CARD_SEATS_4 && await cdp.evaluate(CARD_AGE_JS) === 'fresh', '回線なしでも分岐カードが開ける (データは QR の URL に入っている)');
-    await cdp.send('Page.navigate', { url: URL_BASE + 'index.html' });
-    await sleep(1200);
+    await open();
     check(await cdp.evaluate(`!!document.getElementById('camBtn')`), '回線なしのまま事前受付に戻れる');
     if (server) {
       await cdp.evaluate(`document.getElementById('settings').open = true`);
@@ -552,8 +599,7 @@ async function main() {
       const clearGuard = `sessionStorage.removeItem('prereception.applyAt')`;   // 「直前に切り替えた」の 30 秒の歯止めを外す
 
       console.log('== 版を上げる: 設定の「最新版に更新」');
-      await cdp.send('Page.reload', {});
-      await sleep(1500);
+      await reloadIndex(cdp, false);
       const v0 = siteVersion(siteDir);
       check(await waitVersion(cdp, v0, 5000), '今の版 v' + v0 + ' で開いている');
       await cdp.evaluate(`document.getElementById('settings').open = true`);
@@ -658,9 +704,17 @@ async function main() {
 
     check(cdp.consoleErrors.length === 0, '画面のエラーなし' + (cdp.consoleErrors.length ? ': ' + cdp.consoleErrors.join(' / ') : ''));
   } finally {
-    if (cdp) cdp.close();
+    // ブラウザを閉じてから終わる: kill だけだと Chrome が残ることがあり (Windows)、次に流した検査がその Chrome につながってしまう
+    if (cdp) {
+      try { await Promise.race([cdp.send('Browser.close'), sleep(3000)]); } catch (e) { /* もう閉じている */ }
+      cdp.close();
+    }
     chrome.kill();
     if (server) server.close();
+    for (let i = 0; i < 25; i++) {   // ポートが空くまで待つ (最大 5 秒)
+      try { await fetch(`http://127.0.0.1:${PORT}/json/version`, { signal: AbortSignal.timeout(500) }); } catch (e) { break; }
+      await sleep(200);
+    }
   }
 
   console.log(`\npass=${pass} fail=${failures.length}  (スクリーンショット: ${TMP})`);

@@ -12,11 +12,6 @@
 <link rel="stylesheet" href="card.css">
 </head>
 <body>
-<header>
-  <h1>分岐カード</h1>
-  <span id="ver"></span>
-</header>
-
 <div id="alerts">
   <div id="alertAge" class="alert err" role="alert" hidden></div>
   <div id="alertNewer" class="alert err" role="alert" hidden></div>
@@ -45,6 +40,7 @@
   </section>
 
   <p class="note">Host の運用画面の QR を読んで開くページです。席と分岐は読み取った QR の中に入っていて、このページはどこにも送信しません。作成から 20 分たつと警告が出ます (古い画面・別のコマのタブを見間違えないため)。</p>
+  <p id="ver"></p>
 </main>
 
 <script src="version.js"></script>
