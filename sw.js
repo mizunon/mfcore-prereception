@@ -9,7 +9,7 @@
  * importScripts で読むと、このファイルは変わらないので、読み込んだファイルの HTTP キャッシュ
  * (公開先は 10 分) が切れるまで更新が見つからない (v1.0.1 で iPhone が更新されなかった)。
  */
-var VERSION = '1.1.1';
+var VERSION = '1.1.2';
 
 var CACHE = 'prereception-' + VERSION;
 // card.* = 分岐カード (card.html。Host の運用画面の QR を読んで開く別ページ。同じキャッシュ・同じ版で配る)

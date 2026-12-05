@@ -71,12 +71,12 @@ main, #alerts { max-width: 640px; margin-left: auto; margin-right: auto; }
 }
 /*
  * 1 行目 = 呼ぶ名前 (大きく)、その下に席の番号 (小さく。「この端末の時刻」と同じ大きさと色)。名前を呼びながらカードを渡すため。
- * 名前の無い席 (ゲスト / Host が名前を入れない設定) は、席の番号を大きいまま出す (.unnamed)。
+ * 名前の無い席 (ゲスト / Host が名前を入れない設定) は、1 行目に席の番号を大きく出し、ゲストならその下に小さく「ゲスト」(.unnamed)。
+ * 1 行目は省略しない (長い席の ID も折り返して全部出す。席の ID が端末の ID そのままの会場がある)。
  */
 .seatHead { line-height: 1.3; }
 .seatName { font-size: 24px; font-weight: 800; color: #bfdbfe; overflow-wrap: anywhere; }
-.seatLabel { font-size: 15px; color: var(--sub); white-space: nowrap; }
-.seatHead.unnamed { display: flex; align-items: baseline; gap: 10px; }
+.seatLabel { font-size: 15px; color: var(--sub); overflow-wrap: anywhere; }
 .seatHead.unnamed .seatLabel { font-size: 24px; font-weight: 800; color: var(--text); }
 .seatHead.unnamed .seatName { font-size: 15px; font-weight: 400; color: var(--sub); }
 .choice {

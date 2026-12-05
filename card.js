@@ -140,9 +140,9 @@
       li.className = 'seat' + (s.choice === null ? ' none' : (s.confirmed ? '' : ' pending'));
 
       // 1 行目 = 呼ぶ名前 (大きく)、その下に席の番号 (小さく)。名前を呼びながらカードを渡すため。
-      // 名前の無い席 (ゲスト / Host が名前を入れない設定) は、席の番号を大きいまま出し、ゲストなら横に小さく「ゲスト」
+      // 名前の無い席 (ゲスト / Host が名前を入れない設定) は、1 行目に席の番号を大きく出し、ゲストならその下に小さく「ゲスト」
       var head = document.createElement('div');
-      var label = document.createElement(s.name ? 'div' : 'span');
+      var label = document.createElement('div');
       label.className = 'seatLabel';
       label.textContent = '席 ' + s.label;
       if (s.name) {
@@ -156,7 +156,7 @@
         head.className = 'seatHead unnamed';
         head.appendChild(label);
         if (s.guest) {
-          var guest = document.createElement('span');
+          var guest = document.createElement('div');
           guest.className = 'seatName guest';
           guest.textContent = 'ゲスト';
           head.appendChild(guest);

@@ -305,11 +305,22 @@ async function testCardPage(cdp, backToIndex) {
   check(look.name1.size === '24px' && look.name1.weight === '800', '名前は 24 px の太字 (以前の「席」と同じ大きさ): ' + look.name1.size + ' / ' + look.name1.weight);
   check(look.label1.size === look.sub.size && look.label1.color === look.sub.color && look.label1.top >= look.name1.bottom - 1,
     '席の番号は名前の下に、「この端末の時刻」と同じ大きさ・色: ' + look.label1.size + ' / ' + look.sub.size);
-  check(look.label2.size === '24px' && look.guest2.size === look.sub.size, '名前の無い席 (ゲスト) は席の番号が大きい: ' + look.label2.size);
+  check(look.label2.size === '24px' && look.label2.weight === '800', '名前の無い席 (ゲスト) は 1 行目の席の番号が大きい: ' + look.label2.size);
+  check(look.guest2.size === look.sub.size && look.guest2.color === look.sub.color && look.guest2.top >= look.label2.bottom - 1, '「ゲスト」は 2 行目に小さく: ' + look.guest2.size);
   check(look.gap <= 6.5, '席と席の間は 6 px 以下: ' + look.gap);
   check(await cdp.evaluate(`document.documentElement.scrollWidth <= window.innerWidth`), '横にはみ出していない');
   check(await cdp.evaluate(`getComputedStyle(document.querySelector('.choice')).fontSize`).then(s => parseFloat(s) >= 28), '分岐の文字は 28 px 以上');
   await cdp.screenshot(path.join(TMP, 'shot_card_1_fresh.png'));
+
+  // 1 行目は省略しない: 席の ID が端末の ID そのままの会場 (v1.1.2、「席 CLIENT_…」で ID が読めなかった)。長くても全部出して、折り返す
+  const LONG_ID = 'CLIENT_Q3D12_VENUE-A_0123456789';
+  await openCard(cdp, sampleCard(unixNow() - 25, c => { c.seats[1].label = LONG_ID; c.seats[0].name = 'とても長い名前の体験者さんのお名前です山田太郎'; }));
+  check(await cdp.evaluate(`document.querySelectorAll('#seats .seat')[1].querySelector('.seatLabel').textContent`) === '席 ' + LONG_ID, '長い席の ID を省略しない');
+  check(await cdp.evaluate(`document.querySelectorAll('#seats .seat')[0].querySelector('.seatName').textContent`) === 'とても長い名前の体験者さんのお名前です山田太郎', '長い名前を省略しない');
+  check(await cdp.evaluate(`(() => { const s = document.querySelectorAll('#seats .seat'); const fits = el => el.getBoundingClientRect().right <= s[0].getBoundingClientRect().right + 0.5 && getComputedStyle(el).textOverflow !== 'ellipsis'; return fits(s[1].querySelector('.seatLabel')) && fits(s[0].querySelector('.seatName')) && document.documentElement.scrollWidth <= window.innerWidth; })()`),
+    '長い 1 行目は枠の中で折り返す (横にはみ出さない・「…」にしない)');
+  await cdp.screenshot(path.join(TMP, 'shot_card_1b_long_id.png'));
+  await cdp.evaluate(`localStorage.removeItem('${CARD_LATEST_KEY}')`);   // この後の検査は元の内容のカードで続ける
 
   console.log('== 分岐カード: 開いたまま 20 分を過ぎると警告に変わる (読み込み直しなし)');
   await openCard(cdp, sampleCard(unixNow() - (20 * 60 - 6)));
